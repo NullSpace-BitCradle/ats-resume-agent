@@ -377,19 +377,42 @@ function sentenceWords(text: string, index: number): Set<string> {
 interface Scope {
   start: number;
   end: number;
+  // The scope's first line, and the lines that belong to the scope itself:
+  // up to the next heading, bullet or table row, so sub-scopes are excluded.
+  label: string;
+  own: string;
+  // `text` and `own` again, with " ¶ " between source lines: whether Present ends a
+  // range depends on what is on its own line.
+  datedText: string;
+  datedOwn: string;
   text: string;
 }
 
 // Source scopes as nested ranges: every markdown heading with its sub-headings,
 // and every bullet (at any indent) with the lines indented deeper than its
-// marker, plus lazy continuation lines. Blank lines don't end a bullet.
-function scopes(text: string): { sections: Scope[]; entries: Scope[] } {
+// marker, plus lazy continuation lines. Blank lines don't end a bullet. Table
+// rows are one-line scopes of their own (`rows`), used for dates only.
+function scopes(text: string): { sections: Scope[]; entries: Scope[]; rows: Scope[] } {
   const lines = text.split("\n");
   const indent = (l: string) => l.search(/\S/);
-  const make = (start: number, end: number) => ({ start, end, text: normalize(lines.slice(start, end).join(" ")) });
+  const opensScope = (l: string) => /^(?:#{1,6}\s|\s*[-*+]\s|\s*\|)/.test(l);
+  const make = (start: number, end: number): Scope => {
+    let own = start + 1;
+    while (own < end && !opensScope(lines[own])) own++;
+    return {
+      start, end,
+      label: normalize(lines[start] ?? ""),
+      own: normalize(lines.slice(start, own).join(" ")),
+      text: normalize(lines.slice(start, end).join(" ")),
+      datedOwn: lines.slice(start, own).map(normalize).filter(Boolean).join(" ¶ "),
+      datedText: lines.slice(start, end).map(normalize).filter(Boolean).join(" ¶ "),
+    };
+  };
   const sections: Scope[] = [make(0, lines.length)];
   const entries: Scope[] = [];
+  const rows: Scope[] = [];
   lines.forEach((line, i) => {
+    if (/^\s*\|/.test(line)) rows.push(make(i, i + 1));
     const h = line.match(/^(#{1,6})\s/);
     if (h) {
       let j = i + 1;
@@ -405,7 +428,7 @@ function scopes(text: string): { sections: Scope[]; entries: Scope[] } {
       entries.push(make(i, j));
     }
   });
-  return { sections, entries };
+  return { sections, entries, rows };
 }
 
 // The scopes that contain `term` and hold no smaller scope that also does: a
@@ -437,9 +460,8 @@ export function validate(resume: string, mcd: string, options: Options = {}): Re
   const all = `${cleaned}\n${extraCleaned}`;
   // A heading's parts must come from one MCD section; a certification's name,
   // issuer, and year from one bullet entry, so adjacent certs can't swap years.
-  const { sections: sourceSections, entries: sourceEntries } = scopes(all);
+  const { sections: sourceSections, entries: sourceEntries, rows: sourceRows } = scopes(all);
   const corpus = normalize(`${all}\n${expandParentheticals(all)}`);
-  const dateCorpus = normalize(canonDates(all));
   const numbers = collectNumbers(cleaned);
   // Each job-description number with the words of its sentence.
   const extraOccurrences = extraCleaned
@@ -541,11 +563,96 @@ export function validate(resume: string, mcd: string, options: Options = {}): Re
     else if (!inOneScope(parts, sourceSections)) flag("heading", text, line);
   };
 
-  const checkDate = (raw: string, line: number) => {
-    for (const part of stripLatex(raw).split(/\s*-\s*|\s+to\s+/).map((s) => s.trim()).filter(Boolean)) {
-      checked.dates++;
-      if (!containsTerm(dateCorpus, canonDates(part))) flag("date", part, line);
+  // A resume date range is checked against the career-doc entry it labels, not
+  // against every date in the document. Source scopes that can hold a date:
+  const dateScopes = [...sourceEntries, ...sourceRows, ...sourceSections.slice(1)];
+  const ancestorsOf = (s: Scope) =>
+    dateScopes.filter((a) => a !== s && a.start <= s.start && a.end >= s.end && (a.start < s.start || a.end > s.end));
+  // Texts a range may be found in. The entry whose own label and ancestors'
+  // labels name every part of the heading (employer, role) counts in full; each
+  // scope above it counts only for its own lines (a parent heading's tenure
+  // line), never for its other children, so a sibling role's dates stay out.
+  const identityOf = (labels: string[]) => labels.flatMap((label) => headingParts(stripLatex(label))).map(term);
+  const covers = (s: Scope, identity: string[]) => identity.every((p) => [s, ...ancestorsOf(s)].some((c) => containsTerm(c.label, p)));
+  // "now" or "current" in running text ("is now the standard", "- Present findings
+  // to the board", "Focus: current") does not make a role open-ended. A Present
+  // alias is the end of a range only when what comes before it is a date and a
+  // separator ("Mar 2019 - Present", "2019 through Current"), an end label
+  // ("**End:** Current"), or when it is the whole table cell ("| Present |"), and
+  // the word ends its phrase ("2012 to current Azure" is a sentence, not a range).
+  const OPEN_END_BEFORE = [
+    /\d{4}\s*(?:[-:|]|\b(?:to|through|thru|until|till))\s*$/,
+    /\b(?:end|ended|until|through|thru|to|till)\b[\s*_]*:[\s*_]*$/,
+  ];
+  const canonScope = (t: string) =>
+    canonDates(t.replace(/\b(present|current|now|today)\b/g, (m, _w, at: number, s: string) => {
+      const before = s.slice(s.lastIndexOf("¶", at) + 1, at); // this source line only
+      const after = s.slice(at + m.length);
+      const cell = /\|\s*$/.test(before) && /^\s*(?:\||$|¶)/.test(after);
+      // ...and it ends the phrase: "2012 to current Azure" is a sentence, not a range.
+      const ends = /^[\s*_]*(?:$|¶|[|),.;:(/·•-])/.test(after);
+      return cell || (ends && OPEN_END_BEFORE.some((re) => re.test(before))) ? "present" : `x${m}`;
+    }));
+  // `unique`: a role heading with no employer to bind to is checked against its
+  // title alone, so the title has to name exactly one career-document entry;
+  // "Engineer" at two employers could take either one's dates.
+  const dateTexts = (labels: string[], unique = false) => {
+    const identity = identityOf(labels);
+    if (!identity.length) return [];
+    let homes = dateScopes.filter((s) => identity.some((p) => containsTerm(s.label, p)) && covers(s, identity));
+    if (unique) {
+      const outer = homes.filter((h) => !homes.some((o) => o !== h && o.start <= h.start && o.end >= h.end));
+      if (outer.length !== 1) return [];
+      homes = outer;
     }
+    return homes.flatMap((h) => [h.datedText, ...ancestorsOf(h).map((a) => a.datedOwn)].map((t) => normalize(canonScope(t))));
+  };
+  // A tenure on an employer heading may run from one role's start to another
+  // role's end ("Mar 2019 - Present" over an Engineer entry that ends in 2020
+  // and a Lead entry that is current). Accept it when the two endpoints sit in
+  // two different entries of that employer, neither inside the other. Both in
+  // one entry (a role given another role's dates) is still a mismatch.
+  const spansEntries = (employer: string[], wanted: string[]) => {
+    const identity = identityOf(employer);
+    if (!identity.length || wanted.length !== 2) return false;
+    const entries = dateScopes
+      .filter((s) => covers(s, identity))
+      .map((s) => ({ s, own: normalize(canonScope(s.datedOwn)) }));
+    const holding = (part: string) => entries.filter((e) => endpointsInOrder(e.own, [part]));
+    const inside = (a: Scope, b: Scope) => b.start <= a.start && b.end >= a.end;
+    return holding(wanted[0]).some((a) => holding(wanted[1]).some((b) => a.s !== b.s && !inside(a.s, b.s) && !inside(b.s, a.s)));
+  };
+  // "2019" matches "Mar 2019" in the source; every other endpoint must match whole.
+  const endpoint = (part: string) => (/^\d{4}$/.test(part) ? `(?:mo\\d{1,2} )?${part}` : escapeRegex(part));
+  // Every endpoint, in order, anywhere in the text: "September 2015 through
+  // February 2019", separate Start and End lines, or table cells all qualify.
+  const endpointsInOrder = (text: string, wanted: string[]) => {
+    let from = 0;
+    for (const part of wanted) {
+      const re = new RegExp(`(?<![a-z0-9])${endpoint(part)}(?![a-z0-9])`, "g");
+      re.lastIndex = from;
+      const m = re.exec(text);
+      if (!m) return false;
+      from = m.index + m[0].length;
+    }
+    return true;
+  };
+  const DATE_SEPARATOR = /\s*-\s*|\s+(?:to|through|thru|until|till)\s+/i;
+  // `labels` name the entry the date belongs to; `fallback` is used when no
+  // career-doc entry carries all of them (the role is only mentioned in a body
+  // line, say), so the employer alone has to hold the dates.
+  const checkDate = (raw: string, labels: string[], fallback: string[], tenure: boolean, unbound: boolean, line: number) => {
+    const text = stripLatex(raw);
+    const parts = text.replace(/[‒-―]/g, "-").split(DATE_SEPARATOR).map((s) => s.trim()).filter(Boolean);
+    checked.dates += parts.length;
+    if (!parts.length) return;
+    const wanted = parts.map((part) => normalize(canonDates(part)));
+    let texts = dateTexts(labels, unbound);
+    if (!texts.length) texts = dateTexts(fallback);
+    if (texts.some((t) => endpointsInOrder(t, wanted))) return;
+    if (tenure && spansEntries(fallback, wanted)) return;
+    const missing = parts.filter((_, i) => !texts.some((t) => endpointsInOrder(t, [wanted[i]])));
+    for (const part of missing.length ? missing : [text]) flag("date", part, line);
   };
 
   const checkCert = (cert: string, line: number) => {
@@ -584,10 +691,40 @@ export function validate(resume: string, mcd: string, options: Options = {}): Re
   }
 
   // Employers, titles, degrees, and their dates, in any spacing or nesting.
-  const headings = ["headingBf", "headingIt", "heading"].flatMap((c) => findCommands(body, c, 2));
-  for (const h of headings) {
+  // A role heading belongs to the most recent employer heading in its section,
+  // wherever it sits after it; an employer heading is paired with the role
+  // heading that directly follows it (the usual two-line employer block).
+  const headings = ["headingBf", "headingIt", "heading"]
+    .flatMap((command) => findCommands(body, command, 2).map((h) => ({ ...h, command })))
+    .sort((a, b) => a.at - b.at);
+  const sectionStarts = ["section", "tinysection", "subsection"].flatMap((c) => findCommands(body, c, 1).map((s) => s.at));
+  let employer: { label: string; end: number } | undefined;
+  for (const [i, h] of headings.entries()) {
     checkHeading(h.args[0], at(h.at));
-    if (stripLatex(h.args[1])) checkDate(h.args[1], at(h.at));
+    let labels = [h.args[0]];
+    let fallback: string[] = [];
+    let unbound = false;
+    if (h.command === "headingBf") {
+      employer = { label: h.args[0], end: h.end };
+      fallback = [h.args[0]];
+      const next = headings[i + 1];
+      if (next?.command === "headingIt" && !body.slice(h.end, next.at).trim()) {
+        labels = [h.args[0], next.args[0]];
+      }
+    } else if (h.command === "headingIt") {
+      const next = headings[i + 1];
+      if (employer && !sectionStarts.some((s) => s > employer!.end && s < h.at)) {
+        labels = [h.args[0], employer.label];
+        fallback = [employer.label];
+      } else if (next?.command === "headingBf" && !body.slice(h.end, next.at).trim()) {
+        // Nothing to inherit: a title-first layout, the role heading directly above its employer's.
+        labels = [h.args[0], next.args[0]];
+        fallback = [next.args[0]];
+      } else {
+        unbound = true;
+      }
+    }
+    if (stripLatex(h.args[1])) checkDate(h.args[1], labels, fallback, h.command === "headingBf", unbound, at(h.at));
     blank(h.at, h.end);
   }
   // Client and sub-project titles inside a role are employer-class claims.
