@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.3.3: Dates are checked against the role they label
+
+- Fixed: the validator accepted a resume date range if each endpoint appeared anywhere in the MCD, so two roles could trade dates unnoticed. Each range is now bound to the MCD entry its heading names: an employer heading to its entry, a role heading to the employer above it in the same section (or, in a title-first layout, the employer directly below it in the first entry of a section), and a role heading with no employer only when its title names exactly one entry
+- Dates may sit anywhere in that entry, or on a parent heading's own lines (a tenure line), never in a sibling role. "September 2015 through February 2019", separate Start and End lines, and table cells all match; a year alone matches any month of that year; `-`, `--`, en and em dashes, `to`, `through`, `thru`, `until` and `till` separate the endpoints
+- `Present`, `Current`, `Now` and `Today` count as an open end only where the MCD uses one to end a range (after a date and separator, after an end label, or alone in a table cell), so "- Present findings to the board" no longer makes an ended role open-ended
+- An employer heading's tenure may run from one of its roles' start to another's end
+- New `tools/date-binding.test.ts` (36 tests). One existing test now also expects its unsupported start date to be reported
+
 ## v1.3.2: Write the resume with the file tool
 
 - Resume writer: write the `.tex` with the Write or Edit tool, never a shell heredoc, `echo`, or `printf`. In 3 of 4 real runs on 2026-11-16, a heredoc turned every `\\` row ending into `\` and the compile failed until the agent noticed

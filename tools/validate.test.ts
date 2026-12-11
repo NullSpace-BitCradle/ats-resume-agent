@@ -149,7 +149,7 @@ describe("bypasses from the PR #2 review now fail", () => {
 
   test("a heading with nested braces still has its employer and date checked", () => {
     const tex = plant("\\headingBf{DataFlow Inc.}{August 2017 -- May 2019}", "\\headingBf{Acme {\\small\\textbf{Analytics}}}{August 2012 -- May 2019}");
-    expect(validate(tex, mcd).findings.map((f) => `${f.kind}:${f.token}`)).toEqual(["heading:Acme Analytics", "date:August 2012"]);
+    expect(validate(tex, mcd).findings.map((f) => `${f.kind}:${f.token}`)).toEqual(["heading:Acme Analytics", "date:August 2012", "date:May 2019"]);
   });
 
   test("a client named in \\itemTitle", () => {
